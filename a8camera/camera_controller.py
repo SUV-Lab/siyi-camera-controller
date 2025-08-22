@@ -1,301 +1,203 @@
-import rclpy
+#!/usr/bin/env python3
+import socket
+import struct
+from time import sleep
 
+import rclpy
 from rclpy.node import Node
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+
 from geometry_msgs.msg import Vector3Stamped
-from std_msgs.msg import Float32, Int8
+from std_msgs.msg import Int8
+
 from siyi_sdk.siyi_sdk import SIYISDK
-from time import sleep
 
-_GET_GIMBAL_ATTITUTE_TOPIC =    "a8_mini/get_gimbal_attitude"
-_GET_ZOOM_TOPIC =               "a8_mini/get_zoom_level"
-_SET_GIMBAL_ATTITUDE_TOPIC =    "a8_mini/set_gimbal_attitude"
-_SET_ZOOM_TOPIC =               "a8_mini/set_zoom_level"
-_SET_FOCUS_TOPIC =              "a8_mini/set_focus"
-_SET_PHOTO_TOPIC =              "a8_mini/set_photo"
-_SET_VIDEO_TOPIC =              "a8_mini/set_video"
-
-_CONTROLLER_NODE_NAME =         "a8mini_controller_node"
-_GIMBAL_FRAME_ID =              "A8MINI_Camera_Gimbal"
-
-A8MINI_SERVER_IP =               "192.168.144.25"
-A8MINI_SERVER_PORT =             37260
-
-_PUBLISH_PERIOD_SEC =           0.05
-_QUEUE_SIZE =                   100
-_GIMBAL_KP =                    4
-_GIMBAL_ERR_THRESH =            5.0
-
-# EXECUTOR PARAMETERS
-_THREAD_COUNT =                 2
-_SHUTDOWN_TIMEOUT_SEC =         3.0
+# Constants
+_GET_GIMBAL_ATTITUDE_TOPIC = "a8_mini/get_gimbal_attitude"
+_SET_GIMBAL_ATTITUDE_TOPIC = "a8_mini/set_gimbal_attitude"
+_SET_SOFT_RESTART_TOPIC    = "a8_mini/set_soft_restart"
+_CONTROLLER_NODE_NAME = "a8mini_controller_node"
+_GIMBAL_FRAME_ID = "A8MINI_Camera_Gimbal"
+A8MINI_SERVER_IP = "192.168.10.25"
+A8MINI_SERVER_PORT = 37260
+_PUBLISH_PERIOD_SEC = 0.05
+_QUEUE_SIZE = 100
+_THREAD_COUNT = 2
+_SHUTDOWN_TIMEOUT_SEC = 3.0
 
 class CameraControllerNode(Node):
-    def __init__(self, node_name: str =_CONTROLLER_NODE_NAME, pub_period: float=_PUBLISH_PERIOD_SEC) -> None:
+    def __init__(self, node_name: str = _CONTROLLER_NODE_NAME) -> None:
         super().__init__(node_name)
 
+        # Declare parameters
         self.declare_parameter('system_id', 1)
+        self.declare_parameter('camera_server_ip', A8MINI_SERVER_IP)
+        self.declare_parameter('camera_port', A8MINI_SERVER_PORT)
+        self.declare_parameter('publish_period_sec', _PUBLISH_PERIOD_SEC)
+
         self.system_id = self.get_parameter('system_id').get_parameter_value().integer_value
-        self.topic_name = "drone"+str(self.system_id)
-
-        self.declare_parameter('camera_server_ip', "192.168.144.25")
-        self.declare_parameter('camera_port', 37260)
-
+        self.pub_period = self.get_parameter('publish_period_sec').get_parameter_value().double_value
         camera_server_ip = self.get_parameter('camera_server_ip').get_parameter_value().string_value
         camera_port = self.get_parameter('camera_port').get_parameter_value().integer_value
 
-        self.camera = SIYISDK(server_ip=camera_server_ip, port=camera_port)
-        self.camera.connect()
+        self.camera_ip = camera_server_ip
+        self.camera_port = camera_port
+        self._seq = 0  # SDK SEQ (0~65535), low byte first
 
-        # define callback groups
+        # Initialize camera with retry
+        self.camera = SIYISDK(server_ip=camera_server_ip, port=camera_port)
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                self.camera.connect()
+                self.get_logger().info("Camera connected successfully.")
+                break
+            except Exception as e:
+                self.get_logger().warn(f"Camera connection attempt {attempt + 1} failed: {str(e)}")
+                if attempt == max_retries - 1:
+                    self.get_logger().error("Failed to connect to camera after retries.")
+                    raise
+                sleep(1)
+
+        # Callback groups
         self.publishers_callback_group = MutuallyExclusiveCallbackGroup()
         self.subscribers_callback_group = MutuallyExclusiveCallbackGroup()
-        
-        # define get attribute topics
+
+        # Publishers and subscribers
         self.att_publisher_ = self.create_publisher(
             Vector3Stamped,
-            f"{self.topic_name}/{_GET_GIMBAL_ATTITUTE_TOPIC}",
-            _QUEUE_SIZE, 
+            f"drone{self.system_id}/{_GET_GIMBAL_ATTITUDE_TOPIC}",
+            _QUEUE_SIZE,
             callback_group=self.publishers_callback_group
         )
 
-        self.zoom_publisher_ = self.create_publisher(
-            Float32, 
-            f"{self.topic_name}/{_GET_ZOOM_TOPIC}",
-            _QUEUE_SIZE, 
-            callback_group=self.publishers_callback_group
-        )
-
-        # define set attribute topics
         self.att_subscriber_ = self.create_subscription(
             Vector3Stamped,
-            f"{self.topic_name}/{_SET_GIMBAL_ATTITUDE_TOPIC}",
-            self.set_attitude_callback, 
-            10, 
-            callback_group=self.subscribers_callback_group
-        )
-
-        self.zoom_subscriber_ = self.create_subscription(
-            Float32,
-            f"{self.topic_name}/{_SET_ZOOM_TOPIC}",
-            self.set_zoom_callback, 
+            f"drone{self.system_id}/{_SET_GIMBAL_ATTITUDE_TOPIC}",
+            self.set_attitude_callback,
             10,
             callback_group=self.subscribers_callback_group
         )
 
-        self.focus_subscriber_ = self.create_subscription(
-            Int8, 
-            f"{self.topic_name}/{_SET_FOCUS_TOPIC}",
-            self.set_focus_callback, 
-            10,
-            callback_group=self.subscribers_callback_group
-        )
-
-        self.photo_subscriber_ = self.create_subscription(
+        self.soft_restart_subscriber_ = self.create_subscription(
             Int8,
-            f"{self.topic_name}/{_SET_PHOTO_TOPIC}",
-            self.set_photo_callback,
+            f"drone{self.system_id}/{_SET_SOFT_RESTART_TOPIC}",
+            self.set_soft_restart_callback,
             10,
             callback_group=self.subscribers_callback_group
         )
 
-        self.video_subscriber_ = self.create_subscription(
-            Int8,
-            f"{self.topic_name}/{_SET_VIDEO_TOPIC}",
-            self.set_video_callback,
-            10,
-            callback_group=self.subscribers_callback_group
-        )
-
-        # Initialize zoom level
-        self.camera.requestZoomHold()
-
-        # define publishing frequency and callback function
+        # Timer for periodic publishing
         self.timer_ = self.create_timer(
-            pub_period, 
-            self.publish_data, 
+            self.pub_period,
+            self.publish_data,
             callback_group=self.publishers_callback_group
         )
 
-        self.i = 0
+    @staticmethod
+    def _crc16_ccitt_xmodem(data: bytes) -> int:
+        """CRC-16/CCITT (XModem), poly=0x1021, init=0x0000."""
+        crc = 0x0000
+        poly = 0x1021
+        for b in data:
+            crc ^= (b << 8) & 0xFFFF
+            for _ in range(8):
+                if crc & 0x8000:
+                    crc = ((crc << 1) ^ poly) & 0xFFFF
+                else:
+                    crc = (crc << 1) & 0xFFFF
+        return crc
+
+    def _build_packet(self, cmd_id: int, data: bytes) -> bytes:
+        stx  = b'\x55\x66'                 # 0x6655, low byte first
+        ctrl = b'\x01'                     # matches examples in manual
+        dlen = struct.pack('<H', len(data))
+        seq  = struct.pack('<H', self._seq & 0xFFFF)
+        self._seq = (self._seq + 1) & 0xFFFF
+        body = stx + ctrl + dlen + seq + bytes([cmd_id]) + data
+        crc  = struct.pack('<H', self._crc16_ccitt_xmodem(body))  # low byte first
+        return body + crc
+
+    def request_soft_restart(self, camera_reboot: int, gimbal_reset: int) -> None:
+        """Send CMD_ID 0x80 (Soft Restart). Args are 0/1."""
+        camera_reboot &= 1
+        gimbal_reset  &= 1
+        pkt = self._build_packet(0x80, bytes([camera_reboot, gimbal_reset]))
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.sendto(pkt, (self.camera_ip, self.camera_port))
+            sock.close()
+            self.get_logger().warn(
+                f"Soft restart sent (camera={camera_reboot}, gimbal={gimbal_reset})."
+            )
+        except Exception as e:
+            self.get_logger().error(f"Soft restart send failed: {e}")
+
+    def set_soft_restart_callback(self, msg: Int8) -> None:
+        """Int8 bitmask: 1=Camera reboot, 2=Gimbal reset, 3=both."""
+        mask = int(msg.data)
+        cam = 1 if (mask & 0x01) else 0
+        gim = 1 if (mask & 0x02) else 0
+        if cam == 0 and gim == 0:
+            self.get_logger().warn("Soft restart: no action (0).")
+        self.request_soft_restart(cam, gim)
 
     def publish_data(self) -> None:
-        """
-        Will publish the current gimbal attitude and zoom level.
-        """
+        """Publishes the current gimbal attitude."""
         self.get_attitude_callback()
-        self.get_zoom_callback()
-        self.i += 1
 
     def get_attitude_callback(self) -> None:
-        """
-        Will use the siyi_sdk to publish the current roll, pitch and yaw of the A8MINI Camera.
-        """
-        msg = Vector3Stamped()
-
-        yaw, pitch, roll = self.camera.getAttitude()
-        msg.vector.x = roll
-        msg.vector.y = pitch
-        msg.vector.z = yaw
-        msg.header.stamp = Node.get_clock(self).now().to_msg()
-        msg.header.frame_id = _GIMBAL_FRAME_ID
-
-        self.att_publisher_.publish(msg)
-
-
-    def set_attitude_callback(self, msg: Vector3Stamped) -> None:
-        """
-        Will listen for Vector3Stamped messages to toggle the attitude of the gimbal.
-
-        Args:
-            msg (Vector3Stamped): The message containing the attitude to set in the following format
-            msg.vector.x = roll (will be ignored)
+        """Publishes the current roll, pitch, and yaw of the A8 Mini camera."""
+        try:
+            yaw, pitch, roll = self.camera.getAttitude()
+            msg = Vector3Stamped()
+            msg.vector.x = roll
             msg.vector.y = pitch
             msg.vector.z = yaw
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = _GIMBAL_FRAME_ID
+            self.att_publisher_.publish(msg)
+        except Exception as e:
+            self.get_logger().error(f"Failed to get gimbal attitude: {str(e)}")
+
+    def set_attitude_callback(self, msg: Vector3Stamped) -> None:
+        """Sets the gimbal attitude based on received Vector3Stamped message.
+
+        Args:
+            msg (Vector3Stamped): pitch (vector.y) and yaw (vector.z). Roll (vector.x) is ignored.
         """
-        
         pitch = msg.vector.y
         yaw = msg.vector.z
-        self.get_logger().info(f"Gimbal attitude set to ({pitch}, {yaw}) (pitch, yaw).")
 
-        if (pitch == yaw == 0.0):
-            # use requestCenterGimbal command when pitch and yaw is 0, as the firmware controller is more accurate 
-            # than the one implemented in siyi_sdk.
+        # Validate pitch and yaw ranges (A8 mini: pitch -90~25, yaw -135~135)
+        if not (-90.0 <= pitch <= 25.0 and -135.0 <= yaw <= 135.0):
+            self.get_logger().error(f"Invalid attitude: pitch={pitch}, yaw={yaw}")
+            return
+
+        self.get_logger().info(f"Gimbal attitude set to (pitch={pitch}, yaw={yaw}).")
+        try:
+            if pitch == 0.0 and yaw == 0.0:
+                self.camera.requestCenterGimbal()
+            else:
+                self.camera.requestSetAngles(yaw, pitch)
+        except Exception as e:
+            self.get_logger().error(f"Failed to set gimbal attitude: {str(e)}")
+
+    def destroy_node(self) -> None:
+        """Resets gimbal to (0, 0, 0) and disconnects camera before node destruction."""
+        try:
+            self.get_logger().info("Resetting gimbal to (0, 0, 0) and disconnecting camera.")
             self.camera.requestCenterGimbal()
-        else:
-            self.camera.requestSetAngles(yaw, pitch)
-
-
-    def get_zoom_callback(self) -> None:
-        """
-        Will use the siyi_sdk to publish the zoom level of the A8MINI Camera.
-        """
-        msg = Float32()
-        zoom_level = float(self.camera.getZoomLevel())
-        msg.data = zoom_level
-
-        self.zoom_publisher_.publish(msg)
-        
-
-
-    def set_zoom_callback(self, msg: Float32) -> None:
-        """
-        Will listen for Vector3Stamped messages to toggle the attitude of the gimbal.
-
-        Args:
-            msg (Float32): The message containing the zoom level to set.
-            msg.data = zoom level
-        """
-        val = msg.data
-
-        # if val == 1.0 or val == 30.0:
-        #     self._request_zoom(val)
-        # self.camera.setZoomLevel(val)
-
-        # transform float to int and decimal input for siyi_sdk
-        val = round(val, 1) # round to 1 decimal
-        int_part = int(val)
-        dec_part = int((val - int_part) * 10)
-
-        self.camera.requestAbsZoom(int_part, dec_part)
-        self.get_logger().info(f"Zoom level set to {val}.")
-
-    def set_focus_callback(self, msg: Int8) -> None:
-        """
-        Will listen for Int8 messages to toggle the focus of the camera.
-
-        Args:
-            msg (Int8): The message containing the focus level to set.
-            msg.data = -1 (close shot), 0 (stop focus), 1 (far shot), 2 (auto)
-        """
-        val = msg.data
-        
-        if (val == 2):
-            self.camera.requestAutoFocus()
-            self.get_logger().info(f"Auto focus requested.")
-        elif(val == 1):
-            self.camera.requestLongFocus()
-            self.get_logger().info(f"Long focus requested.")
-        elif(val == 0):
-            self.camera.requestFocusHold()
-            self.get_logger().info(f"Focus hold requested.")
-        elif(val == -1):
-            self.camera.requestCloseFocus()
-            self.get_logger().info(f"Close focus requested.")
-        else:
-            self.get_logger().error(f"Invalid focus argument {val}.")
-            return
-
-    def set_photo_callback(self, msg: Int8) -> None:
-        val = msg.data
-
-        if (val == 1):
-            self.camera.requestPhoto()
-            self.get_logger().info(f"Taking photo requested")
-        else:
-            self.get_logger().error(f"Invalid take photo argument {val}.")
-            return
-
-    def set_video_callback(self, msg: Int8) -> None:
-        command = msg.data
-
-        if command == 1:  # Start recording
-            if not self.camera._record_msg.state:
-                self.get_logger().info("Start Recording.")
-                self.camera.requestRecording()
-                self.record_status = True
-            else:
-                self.get_logger().warning("Recording is already in progress.")
-        elif command == 0:  # Stop recording
-            if self.camera._record_msg.state:
-                self.get_logger().info("Stop Recording.")
-                self.camera.requestRecording()
-                self.record_status = False
-            else:
-                self.get_logger().warning("Recording is not active.")
-        else:
-            self.get_logger().error(f"Invalid record command received: {command}")
-            return
-
-    def _request_zoom(self, zoom) -> None:
-        """
-        Will zoom in or out on the camera and return the zoom level.
-        Zoom level: min = 1.0, max = 30.0
-        Args:
-            zoom: whether to zoom in (zoom = 1) or zoom out (zoom = 0)
-        """
-        cam_zoom = float(self.camera.getZoomLevel())
-        print("Initial zoom level", cam_zoom)
-
-        if zoom < cam_zoom:
-            while zoom < cam_zoom:
-                self.camera.requestZoomOut()
-                cam_zoom = float(self.camera.getZoomLevel())
-        elif zoom > cam_zoom:
-            while zoom > cam_zoom:
-                self.camera.requestZoomIn()
-                cam_zoom = float(self.camera.getZoomLevel())
-        else:
-            pass
-
-        msg_flag = self.camera.requestZoomHold()
-        if (not msg_flag):
-            print("Zoom hold failed")
-            return
-        
-        sleep(1)
-        cam_zoom = float(self.camera.getZoomLevel())
-        sleep(1)
-
-        print("Achieved zoom level: ", cam_zoom)
-
+            sleep(0.5)  # Allow time for gimbal reset
+            self.camera.disconnect()
+        except Exception as e:
+            self.get_logger().error(f"Error during cleanup: {str(e)}")
+        super().destroy_node()
 
 def main(args=None):
-
     rclpy.init(args=args)
     node = CameraControllerNode()
-
     executor = MultiThreadedExecutor(num_threads=_THREAD_COUNT)
     executor.add_node(node)
 
@@ -304,11 +206,9 @@ def main(args=None):
         executor.spin()
     except KeyboardInterrupt:
         node.get_logger().info("Camera controller node stopped manually.")
-    
-    # executor.shutdown(_SHUTDOWN_TIMEOUT_SEC)
-    node.destroy_node()
-    rclpy.shutdown()
-    camera.disconnect()
+    finally:
+        node.destroy_node()
+        rclpy.shutdown()
 
 if __name__ == "__main__":
     main()
